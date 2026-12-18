@@ -2,6 +2,16 @@ apiVersion: v1
 entries:
   cmstate-operator:
   - apiVersion: v2
+    appVersion: 0.5.3
+    created: "2026-12-18T02:11:44.854790318Z"
+    description: A Helm chart for Kubernetes
+    digest: e1fc62c4bce631206de34e89764c862f88b21949d1187ec80e558b1a264ba58d
+    name: cmstate-operator
+    type: application
+    urls:
+    - https://github.com/STollenaar/cmstate-injector-operator/releases/download/cmstate-operator-0.5.3/cmstate-operator-0.5.3.tgz
+    version: 0.5.3
+  - apiVersion: v2
     appVersion: 0.5.2
     created: "2025-09-28T18:35:03.607591621Z"
     description: A Helm chart for Kubernetes
@@ -81,4 +91,4 @@ entries:
     urls:
     - https://github.com/STollenaar/cmstate-injector-operator/releases/download/cmstate-operator-0.1.0/cmstate-operator-0.1.0.tgz
     version: 0.1.0
-generated: "2025-09-28T18:35:03.607625084Z"
+generated: "2026-12-18T02:11:44.854801799Z"
