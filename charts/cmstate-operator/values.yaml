@@ -33,6 +33,10 @@ serviceAccount:
 webhook:
   labels: {}
   annotations: {}
+  # What happens to pod creation and deletion while the operator is unavailable.
+  # Fail: pods are blocked in every namespace that has not opted out.
+  # Ignore: pods proceed, but annotated pods miss their ConfigMap annotation.
+  failurePolicy: Fail
 
 rbac:
   create: true
@@ -42,6 +46,9 @@ rbac:
       - apiGroups: [""]
         resources: ["configmaps"]
         verbs: ["create", "delete", "update", "get", "list", "watch"]
+      - apiGroups: ["apps"]
+        resources: ["daemonsets", "deployments", "replicasets", "statefulsets"]
+        verbs: ["get", "list", "watch"]
       - apiGroups: ["cache.spicedelver.me"]
         resources: ["cmstates"]
         verbs: ["create", "delete", "update", "patch", "get", "list", "watch"]

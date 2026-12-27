@@ -7,6 +7,7 @@ import (
 
 	cachev1alpha1 "github.com/stollenaar/cmstate-injector-operator/api/v1alpha1"
 	v1admission "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -171,5 +172,42 @@ func TestGenerateNameIsStableAndValid(t *testing.T) {
 	empty := &cachev1alpha1.CMTemplate{ObjectMeta: metav1.ObjectMeta{Name: tmplName}}
 	if got := generateName(empty, nil); got != legacyName(tmplName) {
 		t.Fatalf("template without AnnotationReplace = %q, want legacy %q", got, legacyName(tmplName))
+	}
+}
+
+func TestDeleteKeepsAudienceOnlyWhileOwnerRuns(t *testing.T) {
+	now := metav1.Now()
+	for name, tc := range map[string]struct {
+		replicas int32
+		deleting bool
+		want     int
+	}{
+		"running":       {replicas: 2, want: 1},
+		"scaled down":   {replicas: 0, want: 0},
+		"being deleted": {replicas: 2, deleting: true, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rs := &appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "bot-abc", Namespace: ns},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: &tc.replicas},
+			}
+			if tc.deleting {
+				rs.DeletionTimestamp = &now
+				rs.Finalizers = []string{metav1.FinalizerDeleteDependents}
+			}
+			hook, c := newHook(t, testTemplate(), rs)
+
+			pod := botPod("bot-abc-", "BotRole", nil)
+			pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name}}
+			target := targetFromPatch(t, admit(t, hook, v1admission.Create, pod))
+			pod.Annotations[targetAnn] = target
+
+			if resp := admit(t, hook, v1admission.Delete, pod); !resp.Allowed {
+				t.Fatalf("delete not allowed: %v", resp.Result)
+			}
+			if aud := getState(t, c, target).Spec.Audience; len(aud) != tc.want {
+				t.Fatalf("audience = %+v, want %d entries", aud, tc.want)
+			}
+		})
 	}
 }

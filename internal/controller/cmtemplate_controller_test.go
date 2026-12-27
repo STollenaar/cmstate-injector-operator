@@ -51,7 +51,11 @@ var _ = Describe("CMTemplate Controller", func() {
 						Name:      resourceName,
 						Namespace: "default",
 					},
-					// TODO(user): Specify other spec details if needed.
+					Spec: cachev1alpha1.CMTemplateSpec{Template: cachev1alpha1.Template{
+						AnnotationReplace: map[string]string{"example.com/role": "{role}"},
+						CMTemplate:        map[string]string{"config": "role={role}"},
+						TargetAnnotation:  "example.com/configmap",
+					}},
 				}
 				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
 			}

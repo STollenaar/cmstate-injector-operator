@@ -27,6 +27,9 @@ import (
 
 // +kubebuilder:webhook:path=/mutate-v1-pod,mutating=true,failurePolicy=ignore,sideEffects=None,groups="",resources=pods,verbs=create;delete,versions=v1,name=cmstate-operator-webhook.spicedelver.me,admissionReviewVersions=v1
 
+// checkOwner reads the workloads that own a pod.
+// +kubebuilder:rbac:groups=apps,resources=daemonsets;deployments;replicasets;statefulsets,verbs=get;list;watch
+
 type PatchOperation struct {
 	Op    string      `json:"op"`
 	Path  string      `json:"path"`
@@ -279,6 +282,9 @@ func (hook *cmStateCreator) checkOwners(pod *corev1.Pod, ctx context.Context) bo
 	return true
 }
 
+// checkOwner reports whether the owner will keep pods around. An owner that is
+// being deleted won't, even if its replica count is still non-zero (foreground
+// deletion keeps the owner until its pods are gone).
 func (hook *cmStateCreator) checkOwner(owner metav1.OwnerReference, pod *corev1.Pod, ctx context.Context) bool {
 	switch owner.Kind {
 	case "Deployment":
@@ -295,7 +301,7 @@ func (hook *cmStateCreator) checkOwner(owner metav1.OwnerReference, pod *corev1.
 			fmt.Println(err)
 			return false
 		}
-		return *ownerObject.Spec.Replicas != 0
+		return ownerObject.DeletionTimestamp.IsZero() && *ownerObject.Spec.Replicas != 0
 	case "DaemonSet":
 		ownerObject := &appsv1.DaemonSet{}
 		err := hook.Client.Get(
@@ -310,7 +316,7 @@ func (hook *cmStateCreator) checkOwner(owner metav1.OwnerReference, pod *corev1.
 			fmt.Println(err)
 			return false
 		}
-		return true
+		return ownerObject.DeletionTimestamp.IsZero()
 	case "StatefulSet":
 		ownerObject := &appsv1.StatefulSet{}
 		err := hook.Client.Get(
@@ -325,7 +331,7 @@ func (hook *cmStateCreator) checkOwner(owner metav1.OwnerReference, pod *corev1.
 			fmt.Println(err)
 			return false
 		}
-		return *ownerObject.Spec.Replicas != 0
+		return ownerObject.DeletionTimestamp.IsZero() && *ownerObject.Spec.Replicas != 0
 	case "ReplicaSet":
 		ownerObject := &appsv1.ReplicaSet{}
 		err := hook.Client.Get(
@@ -340,7 +346,7 @@ func (hook *cmStateCreator) checkOwner(owner metav1.OwnerReference, pod *corev1.
 			fmt.Println(err)
 			return false
 		}
-		return *ownerObject.Spec.Replicas != 0
+		return ownerObject.DeletionTimestamp.IsZero() && *ownerObject.Spec.Replicas != 0
 	}
 	return false
 }

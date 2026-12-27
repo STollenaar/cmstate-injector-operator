@@ -20,6 +20,7 @@ webhooks:
   - name: cmstate-operator.spicedelver.me
     admissionReviewVersions: ["v1"]
     sideEffects: None
+    failurePolicy: {{ .Values.webhook.failurePolicy }}
     namespaceSelector:
         matchExpressions:
             - key: 'cmstate.spicedelver.me'

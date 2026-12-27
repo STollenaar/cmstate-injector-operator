@@ -33,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/go-logr/logr"
@@ -78,82 +79,104 @@ func (r *CMStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
-	// Check if the CmState instance is marked to be deleted, which is
-	// indicated by the deletion timestamp being set.
-	isCmStateMarkedToBeDeleted := cmState.GetDeletionTimestamp() != nil
-	if isCmStateMarkedToBeDeleted {
-		cm := &corev1.ConfigMap{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: "v1",
-				Kind:       "ConfigMap",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: cmState.Spec.Target,
-			},
-		}
-		r.Delete(ctx, cm)
+	// The ConfigMap is owned by the CMState, so garbage collection removes it.
+	if !cmState.GetDeletionTimestamp().IsZero() {
 		return ctrl.Result{}, nil
-	}
-
-	found := &corev1.ConfigMap{}
-	err = r.Get(ctx, types.NamespacedName{Name: cmState.Spec.Target, Namespace: cmState.Namespace}, found)
-	if cmState.Spec.Target == "" {
-		cm, err := r.configMapForCMState(cmState, ctx, log)
-		if err != nil {
-			log.Error(err, "Failed to define new Configmap resource for CMState")
-
-			// The following implementation will update the status
-			meta.SetStatusCondition(&cmState.Status.Conditions, metav1.Condition{Type: typeAvailableCMState,
-				Status: metav1.ConditionFalse, Reason: "Reconciling",
-				Message: fmt.Sprintf("Failed to create Configmap for the custom resource (%s): (%s)", cmState.Name, err)})
-
-			if err := r.Status().Update(ctx, cmState); err != nil {
-				log.Error(err, "Failed to update CMState status")
-				return ctrl.Result{}, err
-			}
-
-			return ctrl.Result{}, err
-		}
-		log.Info("Creating a new ConfigMap", "ConfigMap.Namespace", cm.Namespace, "ConfigMap.Name", cm.Name)
-		if err = r.Create(ctx, cm); err != nil {
-			log.Error(err, "Failed to create new ConfigMap", "ConfigMap.Namespace", cm.Namespace, "ConfigMap.Name", cm.Name)
-			return ctrl.Result{}, err
-		}
-		cmState.Spec.Target = cm.GetName()
-		err = r.Patch(ctx, cmState, client.Merge)
-		if err != nil {
-			log.Error(err, "Failed to update CMState Audience")
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
-	} else if err != nil {
-		log.Error(err, "Failed to get ConfigMap")
-		return ctrl.Result{}, err
 	}
 
 	if len(cmState.Spec.Audience) == 0 {
-		cm := &corev1.ConfigMap{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: "v1",
-				Kind:       "ConfigMap",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      cmState.Spec.Target,
-				Namespace: cmState.GetNamespace(),
-			},
-		}
-		err = r.Delete(ctx, cm)
-		if err != nil {
-			log.Error(err, "Failed to delete tracked ConfigMap")
-		}
-		err = r.Delete(ctx, cmState)
-		if err != nil {
-			log.Error(err, "Failed to delete CMState")
-			return ctrl.Result{}, err
-		}
+		return ctrl.Result{}, r.cleanup(ctx, cmState)
+	}
+
+	if err := r.ensureConfigMap(ctx, cmState); err != nil {
+		log.Error(err, "Failed to ensure ConfigMap for CMState")
+		return ctrl.Result{}, err
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// cleanup removes a CMState that no pod uses anymore. The ConfigMap is deleted
+// explicitly because one created by an older version may not have an owner yet.
+func (r *CMStateReconciler) cleanup(ctx context.Context, cmState *cachev1alpha1.CMState) error {
+	if cmState.Spec.Target != "" {
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cmState.Spec.Target, Namespace: cmState.Namespace}}
+		if err := client.IgnoreNotFound(r.Delete(ctx, cm)); err != nil {
+			return err
+		}
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, cmState))
+}
+
+// ensureConfigMap makes sure the rendered ConfigMap exists, is owned by the
+// CMState and is recorded as its target. The data of a ConfigMap that is already
+// tracked is left alone.
+func (r *CMStateReconciler) ensureConfigMap(ctx context.Context, cmState *cachev1alpha1.CMState) error {
+	log := log.FromContext(ctx)
+
+	name := cmState.Spec.Target
+	if name == "" {
+		name = cmState.Name
+	}
+
+	found := &corev1.ConfigMap{}
+	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: cmState.Namespace}, found)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	missing := err != nil
+
+	if missing || !metav1.IsControlledBy(found, cmState) {
+		cm := found
+		if missing || cmState.Spec.Target == "" {
+			rendered, err := r.renderConfigMap(ctx, cmState, log)
+			if err != nil {
+				return err
+			}
+			if missing {
+				cm = rendered
+				cm.Name = name
+			} else {
+				// Left behind by an earlier CMState of the same name: its data may be stale.
+				cm.Data = rendered.Data
+			}
+		}
+		if err := controllerutil.SetControllerReference(cmState, cm, r.Scheme); err != nil {
+			return err
+		}
+		if missing {
+			log.Info("Creating a new ConfigMap", "ConfigMap.Namespace", cm.Namespace, "ConfigMap.Name", cm.Name)
+			err = r.Create(ctx, cm)
+		} else {
+			log.Info("Adopting existing ConfigMap", "ConfigMap.Namespace", cm.Namespace, "ConfigMap.Name", cm.Name)
+			err = r.Update(ctx, cm)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	if cmState.Spec.Target == "" {
+		cmState.Spec.Target = name
+		return r.Patch(ctx, cmState, client.Merge)
+	}
+	return nil
+}
+
+// renderConfigMap renders the ConfigMap and records a failure in the CMState status.
+func (r *CMStateReconciler) renderConfigMap(
+	ctx context.Context, cmState *cachev1alpha1.CMState, log logr.Logger) (*corev1.ConfigMap, error) {
+	cm, err := r.configMapForCMState(cmState, ctx, log)
+	if err == nil {
+		return cm, nil
+	}
+	meta.SetStatusCondition(&cmState.Status.Conditions, metav1.Condition{Type: typeAvailableCMState,
+		Status: metav1.ConditionFalse, Reason: "Reconciling",
+		Message: fmt.Sprintf("Failed to create Configmap for the custom resource (%s): (%s)", cmState.Name, err)})
+	if statusErr := r.Status().Update(ctx, cmState); statusErr != nil {
+		log.Error(statusErr, "Failed to update CMState status")
+	}
+	return nil, err
 }
 
 // SetupWithManager sets up the controller with the Manager.
